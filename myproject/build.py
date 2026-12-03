@@ -12,7 +12,7 @@ models only ever see the plan, one milestone and the few files it needs.
 Run it from an empty folder (the project folder). Needs only the Python
 standard library. Keys come from environment variables (see ENV below).
 """
-import json, os, re, subprocess, sys, time, urllib.request, urllib.error, datetime
+import hashlib, json, os, re, subprocess, sys, time, urllib.request, urllib.error, datetime
 
 # ----------------------------------------------------------------- config
 # ENV: GEMINI_API_KEYS=k1,k2,k3  (or GEMINI_API_KEY)  GEMINI_MODEL
@@ -297,14 +297,56 @@ def context_files(rels):
 
 
 def sh(cmd, timeout=300):
-    """Run a command with a stripped environment: no API keys are visible to generated code."""
-    safe_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/tmp"),
-                "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    """Run a command with a stripped environment: no API keys are visible to generated code.
+    If the project has a .venv, its bin folder comes first on PATH."""
+    path = os.environ.get("PATH", "")
+    safe_env = {"HOME": os.environ.get("HOME", "/tmp"), "LANG": "C.UTF-8",
+                "PYTHONDONTWRITEBYTECODE": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+    venv_bin = os.path.abspath(os.path.join(".venv", "bin"))
+    if os.path.isdir(venv_bin):
+        path = venv_bin + os.pathsep + path
+        safe_env["VIRTUAL_ENV"] = os.path.abspath(".venv")
+    safe_env["PATH"] = path
     try:
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout, env=safe_env)
         return r.returncode, (r.stdout + r.stderr)
     except subprocess.TimeoutExpired:
         return 124, "TIMEOUT after %ss" % timeout
+
+
+def ensure_env(st):
+    """Python projects get their own .venv with pytest and requirements.txt installed.
+    Returns "" when ready, otherwise an error text (fed to the fixer like a test failure)."""
+    if not (os.path.exists("requirements.txt") or str(st.get("language", "")).lower().startswith("python")):
+        return ""
+    if not os.path.exists(os.path.join(".venv", "bin", "python")):
+        code, out = sh("python3 -m venv .venv", 180)
+        if code != 0:
+            return "Could not create the virtual environment:\n" + out[-800:]
+    req = read_file("requirements.txt", 10**7) or ""
+    want = hashlib.sha1(("pytest\n" + req).encode()).hexdigest()
+    stamp = os.path.join(STATE_DIR, "env.hash")
+    try:
+        have = open(stamp).read().strip()
+    except OSError:
+        have = ""
+    if want != have:
+        log("installing dependencies into .venv")
+        cmd = ".venv/bin/python -m pip install -q pytest" + (" -r requirements.txt" if req.strip() else "")
+        code, out = sh(cmd, 900)
+        if code != 0:
+            return "Dependency install failed (fix requirements.txt):\n" + out[-1500:]
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(stamp, "w") as f:
+            f.write(want)
+    return ""
+
+
+def run_tests(st):
+    err = ensure_env(st)
+    if err:
+        return 1, err
+    return sh(st["test_cmd"])
 
 
 def git(*args):
@@ -402,7 +444,9 @@ def build_milestone(st, m):
     prompt = ("PLAN:\n%s\n\nCURRENT MILESTONE %d: %s\nGoal: %s\nFiles to create or change: %s\nVerified by: %s\n\n"
               "Existing project files: %s\n\nRelevant current file contents:\n%s\n\n"
               "Implement this milestone now. Include tests for it (or update the existing tests) so the project "
-              "test command `%s` exercises the new work and passes.") % (
+              "test command `%s` exercises the new work and passes. List every third-party package the code "
+              "imports in requirements.txt (one per line); they are installed automatically into a project "
+              "virtual environment, so do not write tests that install packages.") % (
         plan_text, m["id"], m["title"], m["goal"], ", ".join(m["files"]), m.get("tests", ""),
         ", ".join(existing) or "(none)", context_files(ctx_rels), st["test_cmd"])
     text = call_model("write", [{"role": "system", "content": SYS_WRITER}, {"role": "user", "content": prompt}], 12000)
@@ -416,7 +460,7 @@ def build_milestone(st, m):
     for attempt in range(max_fix + 1):
         m["attempts"] += 1
         save_state(st)
-        code, out = sh(st["test_cmd"])
+        code, out = run_tests(st)
         if code == 0:
             log("tests pass")
             break
@@ -469,7 +513,7 @@ def build_milestone(st, m):
             if fixed:
                 backup = {rel: read_file(rel, 10**7) for rel in fixed}
                 write_files(fixed)
-                code, out = sh(st["test_cmd"])
+                code, out = run_tests(st)
                 if code != 0:
                     log("review fix broke tests; reverting it")
                     write_files({k: v for k, v in backup.items() if v is not None})
