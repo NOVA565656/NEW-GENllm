@@ -12,7 +12,7 @@ models only ever see the plan, one milestone and the few files it needs.
 Run it from an empty folder (the project folder). Needs only the Python
 standard library. Keys come from environment variables (see ENV below).
 """
-import hashlib, json, os, re, subprocess, sys, time, urllib.request, urllib.error, datetime
+import ast, hashlib, json, os, re, subprocess, sys, time, urllib.request, urllib.error, datetime
 
 # ----------------------------------------------------------------- config
 # ENV: GEMINI_API_KEYS=k1,k2,k3  (or GEMINI_API_KEY)  GEMINI_MODEL
@@ -296,6 +296,32 @@ def context_files(rels):
     return "\n\n".join(parts) if parts else "(no files yet)"
 
 
+def api_outline(max_chars=6000):
+    """Names (classes, functions, methods and their arguments) of the project's existing Python code,
+    so new code imports and calls exactly what exists instead of guessing."""
+    lines = []
+    for rel in project_tree():
+        base = os.path.basename(rel)
+        if not rel.endswith(".py") or rel.startswith("tests/") or base.startswith("test_") or base == "conftest.py":
+            continue
+        try:
+            with open(rel, errors="replace") as f:
+                tree = ast.parse(f.read())
+        except (OSError, SyntaxError):
+            continue
+        lines.append("module %s (file %s)" % (rel[:-3].replace("/", "."), rel))
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                lines.append("  def %s(%s)" % (node.name, ast.unparse(node.args)))
+            elif isinstance(node, ast.ClassDef):
+                lines.append("  class %s" % node.name)
+                for n in node.body:
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        lines.append("    def %s(%s)" % (n.name, ast.unparse(n.args)))
+    out = "\n".join(lines)
+    return out[:max_chars] if out else "(no Python code yet)"
+
+
 def sh(cmd, timeout=300):
     """Run a command with a stripped environment: no API keys are visible to generated code.
     If the project has a .venv, its bin folder comes first on PATH."""
@@ -466,16 +492,18 @@ def build_milestone(st, m):
     plan_text = read_file("PLAN.md", 8000) or ""
     existing = [f for f in project_tree() if not f.endswith((".pyc",)) and f != "PLAN.md"]
     related = list(dict.fromkeys(m["files"] + [f for f in existing if f in m["files"]]))
-    ctx_rels = related + [f for f in existing if f not in related][:6]
+    ctx_rels = related + [f for f in existing if f not in related and not f.endswith(".md")
+                          and not os.path.basename(f).startswith(".")][:6]
     log("== milestone %d: %s" % (m["id"], m["title"]))
     prompt = ("PLAN:\n%s\n\nCURRENT MILESTONE %d: %s\nGoal: %s\nFiles to create or change: %s\nVerified by: %s\n\n"
-              "Existing project files: %s\n\nRelevant current file contents:\n%s\n\n"
+              "Existing project files: %s\n\nExisting code API (import and call EXACTLY these names; never invent others):\n%s\n\n"
+              "Relevant current file contents:\n%s\n\n"
               "Implement this milestone now. Files from earlier milestones are locked: change only the files listed above, plus any new files you need. Include tests for it (or update the existing tests) so the project "
               "test command `%s` exercises the new work and passes. List every third-party package the code "
               "imports in requirements.txt (one per line); they are installed automatically into a project "
               "virtual environment, so do not write tests that install packages.") % (
         plan_text, m["id"], m["title"], m["goal"], ", ".join(m["files"]), m.get("tests", ""),
-        ", ".join(existing) or "(none)", context_files(ctx_rels), st["test_cmd"])
+        ", ".join(existing) or "(none)", api_outline(), context_files(ctx_rels), st["test_cmd"])
     text = call_model("write", [{"role": "system", "content": SYS_WRITER}, {"role": "user", "content": prompt}], 12000)
     files = pf(text)
     if not files:
@@ -500,9 +528,9 @@ def build_milestone(st, m):
             revert_failed(m)
             return False
         fp = ("The tests failed.\nTest command: %s\n\nOutput (tail):\n%s\n\nMilestone: %s - %s\n\n"
-              "Files involved:\n%s\n\nFix the code so the tests pass. Change only what is needed (never files from earlier milestones), output the FULL "
+              "Existing code API (use exactly these names):\n%s\n\nFiles involved:\n%s\n\nFix the code so the tests pass. Change only what is needed (never files from earlier milestones), output the FULL "
               "content of every file you change, in the required format.") % (
-            st["test_cmd"], out, m["title"], m["goal"], context_files(sorted(touched) + [f for f in project_tree() if f.startswith("test")][:3]))
+            st["test_cmd"], out, m["title"], m["goal"], api_outline(), context_files(sorted(touched) + [f for f in project_tree() if f.startswith("test")][:3]))
         t2 = call_model("fix", [{"role": "system", "content": SYS_WRITER}, {"role": "user", "content": fp}], 12000)
         fixed = pf(t2)
         if fixed:
