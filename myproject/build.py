@@ -434,8 +434,35 @@ def commit(msg):
     return r.returncode == 0
 
 
+def allowed_files(files, m, tracked):
+    """Earlier milestones' files are locked: a milestone may change the files the plan lists for it,
+    requirements.txt, and any NEW file. BUILD_ALLOW_EDIT_OLD=1 lifts the lock."""
+    if env("BUILD_ALLOW_EDIT_OLD") == "1":
+        return files
+    ok = {}
+    for rel, body in files.items():
+        if rel in m["files"] or rel == "requirements.txt" or rel not in tracked:
+            ok[rel] = body
+        else:
+            log("refused change to %s (belongs to an earlier milestone)" % rel)
+    return ok
+
+
+def revert_failed(m):
+    """Put the project back to the last good commit; keep the failed attempt in a git stash."""
+    r = git("-c", "user.name=builder", "-c", "user.email=builder@local", "stash", "push", "-u",
+            "-m", "failed milestone %d" % m["id"])
+    if r.returncode == 0 and "No local changes" not in r.stdout:
+        log("reverted to the last good commit; the failed attempt is saved (git stash list / git stash show -p)")
+
+
 def build_milestone(st, m):
     max_fix = int(env("BUILD_MAX_FIX", "3"))
+    tracked = set(git("ls-files").stdout.split("\n"))
+
+    def pf(text):
+        return allowed_files(parse_files(text), m, tracked)
+
     plan_text = read_file("PLAN.md", 8000) or ""
     existing = [f for f in project_tree() if not f.endswith((".pyc",)) and f != "PLAN.md"]
     related = list(dict.fromkeys(m["files"] + [f for f in existing if f in m["files"]]))
@@ -443,14 +470,14 @@ def build_milestone(st, m):
     log("== milestone %d: %s" % (m["id"], m["title"]))
     prompt = ("PLAN:\n%s\n\nCURRENT MILESTONE %d: %s\nGoal: %s\nFiles to create or change: %s\nVerified by: %s\n\n"
               "Existing project files: %s\n\nRelevant current file contents:\n%s\n\n"
-              "Implement this milestone now. Include tests for it (or update the existing tests) so the project "
+              "Implement this milestone now. Files from earlier milestones are locked: change only the files listed above, plus any new files you need. Include tests for it (or update the existing tests) so the project "
               "test command `%s` exercises the new work and passes. List every third-party package the code "
               "imports in requirements.txt (one per line); they are installed automatically into a project "
               "virtual environment, so do not write tests that install packages.") % (
         plan_text, m["id"], m["title"], m["goal"], ", ".join(m["files"]), m.get("tests", ""),
         ", ".join(existing) or "(none)", context_files(ctx_rels), st["test_cmd"])
     text = call_model("write", [{"role": "system", "content": SYS_WRITER}, {"role": "user", "content": prompt}], 12000)
-    files = parse_files(text)
+    files = pf(text)
     if not files:
         log("writer returned no files")
         return False
@@ -470,13 +497,14 @@ def build_milestone(st, m):
             log("giving up on milestone %d; last output kept in .builder/last_failure.txt" % m["id"])
             with open(os.path.join(STATE_DIR, "last_failure.txt"), "w") as f:
                 f.write(out)
+            revert_failed(m)
             return False
         fp = ("The tests failed.\nTest command: %s\n\nOutput (tail):\n%s\n\nMilestone: %s - %s\n\n"
-              "Files involved:\n%s\n\nFix the code so the tests pass. Change only what is needed, output the FULL "
+              "Files involved:\n%s\n\nFix the code so the tests pass. Change only what is needed (never files from earlier milestones), output the FULL "
               "content of every file you change, in the required format.") % (
             st["test_cmd"], out, m["title"], m["goal"], context_files(sorted(touched) + [f for f in project_tree() if f.startswith("test")][:3]))
         t2 = call_model("fix", [{"role": "system", "content": SYS_WRITER}, {"role": "user", "content": fp}], 12000)
-        fixed = parse_files(t2)
+        fixed = pf(t2)
         if fixed:
             write_files(fixed)
             touched |= set(fixed)
@@ -508,7 +536,7 @@ def build_milestone(st, m):
             fp = ("A reviewer found these issues in the code you wrote:\n%s\n\nFiles:\n%s\n\nFix them without "
                   "breaking the tests. Output the FULL content of every file you change.") % (
                 json.dumps(serious, indent=1), context_files(sorted(touched)))
-            fixed = parse_files(call_model("fix", [{"role": "system", "content": SYS_WRITER},
+            fixed = pf(call_model("fix", [{"role": "system", "content": SYS_WRITER},
                                                    {"role": "user", "content": fp}], 12000))
             if fixed:
                 backup = {rel: read_file(rel, 10**7) for rel in fixed}
